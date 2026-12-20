@@ -10,6 +10,7 @@ Supports two modes:
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import math
@@ -354,12 +355,92 @@ def collect_git_with_pytest(
     }
 
 
+def import_retecs_csv(
+    csv_path: Path,
+    db_path: Path = DEFAULT_DB_PATH,
+    dataset_name: str = "paintcontrol",
+) -> dict[str, int]:
+    """Import a real industrial CI dataset in RETECS CSV format (e.g. paintcontrol.csv).
+
+    Expected semicolon-delimited columns:
+    Id;Name;Duration;CalcPrio;LastRun;LastResults;Verdict;Cycle
+    """
+    if not csv_path.exists():
+        raise FileNotFoundError(f"CSV dataset not found: {csv_path}")
+
+    init_db(db_path)
+    cycles_seen: set[str] = set()
+    tests_seen: set[str] = set()
+    total_runs = 0
+    total_failures = 0
+
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh, delimiter=";")
+        with get_connection(db_path) as conn:
+            for row in reader:
+                cycle = (row.get("Cycle") or "").strip()
+                test_name = (row.get("Name") or "").strip()
+                if not cycle or not test_name:
+                    continue
+
+                sha = f"{dataset_name}_cycle_{int(cycle):04d}" if cycle.isdigit() else f"{dataset_name}_{cycle}"
+                test_id = f"{dataset_name}::{test_name}"
+                duration_ms = float(row.get("Duration") or 0.0)
+                verdict = int(row.get("Verdict") or 0)
+                status = "fail" if verdict == 1 else "pass"
+                last_run = (row.get("LastRun") or "").strip()
+                ts = last_run.replace(" ", "T") + "+00:00" if last_run else datetime.now(timezone.utc).isoformat()
+
+                if sha not in cycles_seen:
+                    cycles_seen.add(sha)
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO commits
+                        (commit_sha, author, timestamp, files_changed_json, lines_added, lines_deleted,
+                         is_config_changed, diff_entropy)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (sha, dataset_name, ts, "[]", 0, 0, 0, 0.0),
+                    )
+
+                if test_id not in tests_seen:
+                    tests_seen.add(test_id)
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO test_cases (test_id, file_path, module_name, avg_duration_ms)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (test_id, f"tests/{dataset_name}.py", dataset_name, duration_ms),
+                    )
+
+                err_hash = hashlib.md5(f"{sha}-{test_id}".encode()).hexdigest()[:10] if status == "fail" else None
+                conn.execute(
+                    """
+                    INSERT INTO test_runs (commit_sha, test_id, status, duration_ms, error_hash, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (sha, test_id, status, duration_ms, err_hash, ts),
+                )
+                total_runs += 1
+                if status == "fail":
+                    total_failures += 1
+
+    return {
+        "commits": len(cycles_seen),
+        "test_cases": len(tests_seen),
+        "test_runs": total_runs,
+        "failures": total_failures,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Collect commit/test history for Smart-PTS.")
-    parser.add_argument("--mode", choices=["synthetic", "git", "git-pytest"], default="synthetic")
+    parser.add_argument("--mode", choices=["synthetic", "git", "git-pytest", "retecs"], default="synthetic")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
     parser.add_argument("--commits", type=int, default=120)
     parser.add_argument("--repo", type=str, default=".", help="Path to Git repo (for --mode git / git-pytest)")
+    parser.add_argument("--csv", type=Path, default=None, help="Path to RETECS CSV file (for --mode retecs)")
+    parser.add_argument("--name", type=str, default="paintcontrol", help="Dataset prefix (for --mode retecs)")
     args = parser.parse_args()
 
     if args.mode == "synthetic":
@@ -368,6 +449,11 @@ def main() -> None:
     elif args.mode == "git":
         count = collect_git_commits(repo_path=args.repo, db_path=args.db, max_commits=args.commits)
         print(f"Ingested {count} commits from {args.repo} into {args.db}")
+    elif args.mode == "retecs":
+        if args.csv is None:
+            raise ValueError("--csv is required when --mode retecs")
+        summary = import_retecs_csv(csv_path=args.csv, db_path=args.db, dataset_name=args.name)
+        print(f"Imported real RETECS dataset at {args.db}: {summary}")
     else:
         summary = collect_git_with_pytest(repo_path=args.repo, db_path=args.db, max_commits=args.commits)
         print(f"Collected real git+pytest dataset at {args.db}: {summary}")

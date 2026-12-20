@@ -22,7 +22,7 @@ flowchart LR
 smart-pts/
 ├── api/                    # FastAPI inference API + SQLite schema
 ├── ml/                     # Thu thập data, feature engineering, train, evaluate
-├── pytest_pts/             # Custom pytest plugin (--pts-url, --pts-top-k, --pts-report)
+├── pytest_pts/             # Custom pytest plugin (--pts-url, --pts-top-k, --pts-report, --pts-fail-fast, --pts-explain)
 ├── dashboard/              # Streamlit dashboard (metrics + flaky tests)
 ├── tests/                  # Unit tests cho feature & metric
 ├── .github/workflows/      # GitHub Actions workflow mẫu
@@ -54,8 +54,16 @@ Xem tài liệu API tại `http://127.0.0.1:8000/docs`.
 
 ### 4. Chạy `pytest` với plugin Smart-PTS
 ```powershell
-pytest --pts-url=http://127.0.0.1:8000 --pts-top-k=0.3 --pts-report
+pytest --pts-url=http://127.0.0.1:8000 --pts-top-k=0.3 --pts-report --pts-fail-fast --pts-explain --pts-explain-limit=10
 ```
+Các cờ hỗ trợ:
+- `--pts-url`: URL của FastAPI Smart-PTS service (mặc định đọc từ biến môi trường `SMART_PTS_URL`).
+- `--pts-top-k`: Tỷ lệ test rủi ro cao nhất cần chạy (`0 < k <= 1.0`, mặc định `1.0` chỉ sắp xếp ưu tiên).
+- `--pts-report`: Gửi kết quả chạy test về `POST /report-results` sau khi phiên test kết thúc.
+- `--pts-fail-fast`: Dừng phiên `pytest` ngay sau test fail đầu tiên (dùng `session.shouldstop` nên vẫn gửi được `--pts-report`).
+- `--pts-explain`: In bảng giải thích thứ hạng (`rank`, `RUN`/`SKIP`, `fail_prob`, `test_id`).
+- `--pts-explain-limit`: Số test tối đa hiển thị khi bật `--pts-explain` (mặc định `10`; `0` để hiện tất cả).
+
 Nếu API không phản hồi, plugin sẽ tự **fallback** chạy toàn bộ test theo thứ tự mặc định để không làm sập CI.
 
 ### 5. Mở Dashboard

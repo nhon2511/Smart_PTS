@@ -15,6 +15,8 @@ from typing import Any
 import httpx
 import pytest
 
+from pytest_pts.logic import format_rank_explanation, should_stop_on_failure
+
 CONFIG_FILENAMES = {"pyproject.toml", "requirements.txt", "Dockerfile"}
 
 
@@ -75,6 +77,25 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Report test outcomes back to Smart-PTS API after the session finishes.",
     )
+    group.addoption(
+        "--pts-fail-fast",
+        action="store_true",
+        default=False,
+        help="Stop the pytest session immediately after the first failing test call.",
+    )
+    group.addoption(
+        "--pts-explain",
+        action="store_true",
+        default=False,
+        help="Print a ranked explanation summary returned by the Smart-PTS API.",
+    )
+    group.addoption(
+        "--pts-explain-limit",
+        action="store",
+        type=int,
+        default=10,
+        help="Maximum number of ranked tests to display with --pts-explain (0 = all).",
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -123,10 +144,15 @@ def pytest_collection_modifyitems(session: pytest.Session, config: pytest.Config
             config.hook.pytest_deselected(items=deselected)
             items[:] = selected
 
+    ranked_entries = data.get("ranked_tests", [])
+    model_used = str(data.get("model_used", "unknown"))
     print(
-        f"\n[smart-pts] model={data.get('model_used')} "
+        f"\n[smart-pts] model={model_used} "
         f"selected={len(items)}/{data.get('total_tests')} (top_k={top_k})"
     )
+    if config.getoption("--pts-explain"):
+        explain_limit = int(config.getoption("--pts-explain-limit"))
+        print(format_rank_explanation(ranked_entries, limit=explain_limit, model_used=model_used))
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -157,6 +183,11 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]):
         "duration_ms": round(report.duration * 1000.0, 2),
         "error_hash": err_hash,
     }
+
+    fail_fast = bool(item.config.getoption("--pts-fail-fast"))
+    if should_stop_on_failure(fail_fast, status) and not item.session.shouldstop:
+        item.session.shouldstop = True
+        print(f"\n[smart-pts] Fail-fast triggered by {item.nodeid}.")
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

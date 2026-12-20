@@ -68,3 +68,12 @@ class MetricsSummaryResponse(BaseModel):
     total_test_runs: int
     overall_fail_rate: float
     model_loaded: str
+
+
+class ModelVersionEntry(BaseModel):
+    version: str
+    trained_at: str
+    best_model: str
+    top_k_frac: float
+    split_sizes: dict[str, int] = Field(default_factory=dict)
+    metrics: dict[str, dict[str, float]] = Field(default_factory=dict)

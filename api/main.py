@@ -14,11 +14,13 @@ from api.db import DEFAULT_DB_PATH, get_connection, init_db
 from api.schemas import (
     FlakyTestItem,
     MetricsSummaryResponse,
+    ModelVersionEntry,
     RankTestsRequest,
     RankTestsResponse,
     ReportResultsRequest,
     ReportResultsResponse,
 )
+from ml.artifacts_history import load_model_history
 from api.service import (
     build_ranked_items,
     compute_diff_entropy,
@@ -264,3 +266,13 @@ def flaky_tests(limit: int = 10) -> list[FlakyTestItem]:
         hist[row["test_id"]].append(1 if row["status"] == "fail" else 0)
 
     return compute_flaky_tests(hist, limit=limit)
+
+
+@app.get("/models/history", response_model=list[ModelVersionEntry])
+def models_history(limit: int = 20) -> list[ModelVersionEntry]:
+    entries = load_model_history(
+        ARTIFACTS_DIR / "model_history.json",
+        fallback_metadata_path=ARTIFACTS_DIR / "metadata.json",
+        limit=limit,
+    )
+    return [ModelVersionEntry(**entry) for entry in entries]

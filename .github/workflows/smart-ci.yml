@@ -27,7 +27,7 @@ jobs:
           SMART_PTS_URL: ${{ vars.SMART_PTS_URL || '' }}
         run: |
           if [ -n "$SMART_PTS_URL" ]; then
-            pytest --pts-url="$SMART_PTS_URL" --pts-top-k=0.3 --pts-report
+            pytest --pts-url="$SMART_PTS_URL" --pts-top-k=0.3 --pts-report --pts-fail-fast --pts-explain --pts-explain-limit=10
           else
             pytest
           fi

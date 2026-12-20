@@ -8,6 +8,7 @@ import random
 from pathlib import Path
 
 from api.db import DEFAULT_DB_PATH, get_connection
+from ml.artifacts_history import record_model_run
 from ml.evaluate import evaluate_rankings
 from ml.features import FEATURE_COLUMNS, build_feature_rows_from_db
 
@@ -114,6 +115,7 @@ def train_and_evaluate(db_path: Path = DEFAULT_DB_PATH, top_k_frac: float = 0.2)
             "metrics": results,
         }
         (ARTIFACTS_DIR / "metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        record_model_run(ARTIFACTS_DIR / "model_history.json", metadata)
     except ImportError:
         print("scikit-learn/joblib not installed; evaluated random & heuristic baselines only.")
 

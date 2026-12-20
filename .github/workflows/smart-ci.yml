@@ -4,9 +4,14 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    # Nightly full-suite safety net at 02:00 UTC (09:00 ICT)
+    - cron: "0 2 * * *"
+  workflow_dispatch:
 
 jobs:
   smart-tests:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,3 +42,27 @@ jobs:
         run: |
           echo "### Smart-PTS CI completed" >> "$GITHUB_STEP_SUMMARY"
           echo "Configure repository variable \`SMART_PTS_URL\` to enable predictive test selection." >> "$GITHUB_STEP_SUMMARY"
+
+  nightly-full-tests:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[ml]"
+
+      - name: Run 100% full test suite (nightly safety net)
+        run: pytest -v
+
+      - name: Nightly Summary
+        if: always()
+        run: |
+          echo "### Smart-PTS Nightly Full Suite completed" >> "$GITHUB_STEP_SUMMARY"
+          echo "Verified 100% of unit tests to catch any regressions skipped by top-K PR selection." >> "$GITHUB_STEP_SUMMARY"

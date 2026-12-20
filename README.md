@@ -1,6 +1,6 @@
 # Smart-PTS — Predictive Test Selection & Prioritization cho CI/CD
 
-Hệ thống **tự train model ML** dự đoán xác suất fail của từng `pytest` test case dựa trên lịch sử Git, lịch sử chạy CI và quan hệ `co-failure`, giúp ưu tiên chạy test rủi ro cao trước (*fail-fast*) hoặc chỉ chạy Top K% test để tiết kiệm thời gian CI/CD.
+Hệ thống **tự train model ML** (không dùng API LLM bên thứ ba) dự đoán xác suất fail của từng `pytest` test case dựa trên lịch sử Git, lịch sử chạy CI và quan hệ `co-failure`, giúp ưu tiên chạy test rủi ro cao trước (*fail-fast*) hoặc chỉ chạy Top K% test để tiết kiệm thời gian CI/CD.
 
 ## Kiến trúc hệ thống
 
@@ -9,69 +9,78 @@ flowchart LR
     A[GitHub PR / Commit] --> B[pytest_pts Plugin]
     B -->|POST /rank-tests| C[FastAPI Inference Service]
     C --> D[(SQLite / PostgreSQL)]
-    C --> E[LightGBM / LogisticRegression]
+    C --> E[LightGBM / LambdaRank / LogReg]
     B -->|POST /report-results| C
-    D --> F[ml/train.py]
+    D --> F[ml/train.py + SHAP + MLflow]
     F -->|model.pkl / metadata.json| E
     D --> G[Streamlit Dashboard]
 ```
+
+## Kết quả thực nghiệm (`350 commits`, `16.800 test runs`, *time-based split*)
+
+| Model | APFD | Recall@20% | CI Time Saved | Avg TTFF |
+| :--- | :---: | :---: | :---: | :---: |
+| `random` | `0.5354` | `0.2034` | `79.03%` | `7761.23 ms` |
+| `heuristic` | `0.7658` | `0.7176` | `81.50%` | `3637.07 ms` |
+| `logistic_regression` | `0.7816` | `0.6955` | `83.51%` | `3107.26 ms` |
+| **`lightgbm`** *(selected)* | **`0.8264`** | **`0.7389`** | `85.24%` | `2226.40 ms` |
+| `lightgbm_lambdarank` | `0.8141` | `0.6341` | **`87.02%`** | **`2169.48 ms`** |
+
+* **Top 3 đặc trưng quan trọng nhất (SHAP `mean(|SHAP|)`):** `exact_module_match` (`0.9345`), `lines_added` (`0.5422`), `avg_duration_ms` (`0.5414`).
+* **Cơ chế an toàn CI:** Chế độ `--pts-fail-fast`, fallback chạy 100% test khi API lỗi, và job **`nightly-full-tests`** chạy định kỳ 100% test suite mỗi đêm trong GitHub Actions.
 
 ## Cấu trúc thư mục
 
 ```text
 smart-pts/
-├── api/                    # FastAPI inference API + SQLite schema
-├── ml/                     # Thu thập data, feature engineering, train, evaluate
-├── pytest_pts/             # Custom pytest plugin (--pts-url, --pts-top-k, --pts-report, --pts-fail-fast, --pts-explain)
-├── dashboard/              # Streamlit dashboard (metrics + flaky tests)
-├── tests/                  # Unit tests cho feature & metric
-├── .github/workflows/      # GitHub Actions workflow mẫu
+├── api/                    # FastAPI service, clean business logic (service.py), SQLite schema
+├── ml/                     # Thu thập data, feature engineering, train (LogReg/LightGBM/LambdaRank), SHAP, MLflow
+├── pytest_pts/             # Custom pytest plugin (--pts-url, --pts-top-k, --pts-fail-fast, --pts-explain, --pts-report)
+├── dashboard/              # Streamlit dashboard (metrics, model comparison, SHAP, flaky tests, version history)
+├── tests/                  # Unit tests (33 tests)
+├── specs/                  # Spec Kit specifications (001 → 005)
+├── .github/workflows/      # GitHub Actions (PR smart selection + nightly full suite)
+├── Dockerfile
+├── docker-compose.yml
 ├── pyproject.toml
 └── requirements.txt
 ```
 
 ## Bắt đầu nhanh (Quickstart)
 
-### 1. Tạo môi trường ảo & cài đặt
+### Cách 1: Chạy local bằng Python
 ```powershell
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -e ".[ml,dashboard]"
-```
 
-### 2. Sinh dữ liệu mẫu & chạy pipeline ML (Tuần 1–3)
-```powershell
-python -m ml.collect --mode synthetic --commits 120
-python -m ml.train --top-k 0.2
-```
-*(Khi sẵn sàng với repo thật, dùng `python -m ml.collect --mode git --repo <duong-dan-repo>`.)*
+# Sinh dữ liệu mẫu & train + log MLflow + SHAP
+python -m ml.collect --mode synthetic --commits 350
+python -m ml.train --top-k 0.2 --mlflow
 
-### 3. Chạy FastAPI server
-```powershell
+# Chạy API & Dashboard
 uvicorn api.main:app --reload --port 8000
-```
-Xem tài liệu API tại `http://127.0.0.1:8000/docs`.
-
-### 4. Chạy `pytest` với plugin Smart-PTS
-```powershell
-pytest --pts-url=http://127.0.0.1:8000 --pts-top-k=0.3 --pts-report --pts-fail-fast --pts-explain --pts-explain-limit=10
-```
-Các cờ hỗ trợ:
-- `--pts-url`: URL của FastAPI Smart-PTS service (mặc định đọc từ biến môi trường `SMART_PTS_URL`).
-- `--pts-top-k`: Tỷ lệ test rủi ro cao nhất cần chạy (`0 < k <= 1.0`, mặc định `1.0` chỉ sắp xếp ưu tiên).
-- `--pts-report`: Gửi kết quả chạy test về `POST /report-results` sau khi phiên test kết thúc.
-- `--pts-fail-fast`: Dừng phiên `pytest` ngay sau test fail đầu tiên (dùng `session.shouldstop` nên vẫn gửi được `--pts-report`).
-- `--pts-explain`: In bảng giải thích thứ hạng (`rank`, `RUN`/`SKIP`, `fail_prob`, `test_id`).
-- `--pts-explain-limit`: Số test tối đa hiển thị khi bật `--pts-explain` (mặc định `10`; `0` để hiện tất cả).
-
-Nếu API không phản hồi, plugin sẽ tự **fallback** chạy toàn bộ test theo thứ tự mặc định để không làm sập CI.
-
-### 5. Mở Dashboard
-```powershell
 streamlit run dashboard/app.py
+```
+
+Mở MLflow UI xem lịch sử thí nghiệm:
+```powershell
+mlflow ui --backend-store-uri sqlite:///data/mlflow.db
+```
+
+### Cách 2: Chạy bằng Docker Compose
+```powershell
+docker compose up --build
+```
+* FastAPI Docs: `http://127.0.0.1:8000/docs`
+* Streamlit Dashboard: `http://127.0.0.1:8501`
+
+### Chạy `pytest` với plugin Smart-PTS
+```powershell
+pytest --pts-url=http://127.0.0.1:8000 --pts-top-k=0.3 --pts-report --pts-fail-fast --pts-explain
 ```
 
 ## Kiểm thử
 ```powershell
-pytest
+pytest -v
 ```

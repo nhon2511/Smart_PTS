@@ -1,0 +1,31 @@
+services:
+  api:
+    build: .
+    container_name: smart-pts-api
+    ports:
+      - "8000:8000"
+    environment:
+      - SMART_PTS_DB=/app/data/smart_pts.db
+    volumes:
+      - ./data:/app/data
+      - ./ml/artifacts:/app/ml/artifacts
+    command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  dashboard:
+    build: .
+    container_name: smart-pts-dashboard
+    ports:
+      - "8501:8501"
+    environment:
+      - SMART_PTS_URL=http://api:8000
+    volumes:
+      - ./ml/artifacts:/app/ml/artifacts:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    command: ["streamlit", "run", "dashboard/app.py", "--server.address=0.0.0.0", "--server.port=8501"]

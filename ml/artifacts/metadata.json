@@ -1,0 +1,54 @@
+{
+  "best_model": "logistic_regression",
+  "feature_columns": [
+    "fail_rate_last_10",
+    "fail_rate_last_30",
+    "commits_since_last_fail",
+    "avg_duration_ms",
+    "flip_count",
+    "num_files_changed",
+    "lines_added",
+    "lines_deleted",
+    "diff_entropy",
+    "touched_config_file",
+    "exact_module_match",
+    "path_distance",
+    "co_failure_score"
+  ],
+  "top_k_frac": 0.2,
+  "split_sizes": {
+    "train": 2016,
+    "val": 432,
+    "test": 432
+  },
+  "metrics": {
+    "random": {
+      "apfd": 0.375,
+      "recall_at_20pct": 0.1389,
+      "ci_time_saved_pct": 80.84,
+      "avg_ttff_ms": 11805.5,
+      "failing_commits": 6.0
+    },
+    "heuristic": {
+      "apfd": 0.6924,
+      "recall_at_20pct": 0.4167,
+      "ci_time_saved_pct": 83.85,
+      "avg_ttff_ms": 5434.36,
+      "failing_commits": 6.0
+    },
+    "logistic_regression": {
+      "apfd": 0.7254,
+      "recall_at_20pct": 0.3333,
+      "ci_time_saved_pct": 84.87,
+      "avg_ttff_ms": 3977.18,
+      "failing_commits": 6.0
+    },
+    "lightgbm": {
+      "apfd": 0.678,
+      "recall_at_20pct": 0.2639,
+      "ci_time_saved_pct": 88.8,
+      "avg_ttff_ms": 3394.45,
+      "failing_commits": 6.0
+    }
+  }
+}

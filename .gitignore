@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Data & artifacts
+data/
+*.db
+*.sqlite3
+mlruns/
+ml/artifacts/*.pkl
+ml/artifacts/*.txt
+ml/artifacts/*.onnx
+
+# Environment
+.env
+.DS_Store
+Thumbs.db

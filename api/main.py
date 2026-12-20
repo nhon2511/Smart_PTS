@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,13 +14,20 @@ from api.db import DEFAULT_DB_PATH, get_connection, init_db
 from api.schemas import (
     FlakyTestItem,
     MetricsSummaryResponse,
-    RankedTestItem,
     RankTestsRequest,
     RankTestsResponse,
     ReportResultsRequest,
     ReportResultsResponse,
 )
-from ml.features import FEATURE_COLUMNS, compute_pair_features
+from api.service import (
+    build_ranked_items,
+    compute_diff_entropy,
+    compute_flaky_tests,
+    compute_overall_fail_rate,
+    score_feature_rows,
+    extract_test_file_and_module,
+)
+from ml.features import compute_pair_features
 
 ARTIFACTS_DIR = Path(__file__).resolve().parent.parent / "ml" / "artifacts"
 
@@ -61,16 +67,6 @@ def _load_model() -> None:
 def on_startup() -> None:
     init_db(DEFAULT_DB_PATH)
     _load_model()
-
-
-def _test_file_and_module(test_id: str) -> tuple[str, str]:
-    file_path = test_id.split("::", 1)[0]
-    stem = Path(file_path).stem.lower()
-    if stem.startswith("test_"):
-        stem = stem[len("test_") :]
-    if stem.endswith("_test"):
-        stem = stem[: -len("_test")]
-    return file_path, stem
 
 
 def _load_historical_state(conn: Any, changed_files: list[str]) -> tuple[dict, dict, dict, dict, dict, int]:
@@ -132,7 +128,7 @@ def health() -> dict[str, str]:
 @app.post("/rank-tests", response_model=RankTestsResponse)
 def rank_tests(req: RankTestsRequest) -> RankTestsResponse:
     now = datetime.now(timezone.utc).isoformat()
-    diff_entropy = math.log2(len(req.changed_files) + 1) if req.changed_files else 0.0
+    diff_entropy = compute_diff_entropy(req.changed_files)
 
     with get_connection(DEFAULT_DB_PATH) as conn:
         history, durations, last_fail_seen, co_fail, file_touches, _ = _load_historical_state(
@@ -142,7 +138,7 @@ def rank_tests(req: RankTestsRequest) -> RankTestsResponse:
 
         feature_rows: list[dict[str, float]] = []
         for tid in req.test_ids:
-            file_path, _ = _test_file_and_module(tid)
+            file_path, _ = extract_test_file_and_module(tid)
             since_fail = (max_idx - last_fail_seen[tid]) if tid in last_fail_seen else 999
             feats = compute_pair_features(
                 changed_files=req.changed_files,
@@ -160,46 +156,16 @@ def rank_tests(req: RankTestsRequest) -> RankTestsResponse:
             )
             feature_rows.append(feats)
 
-        if _MODEL_OBJ is not None and feature_rows:
-            import numpy as np
+        probs = score_feature_rows(feature_rows, model=_MODEL_OBJ)
+        ranked_items = build_ranked_items(req.test_ids, probs, req.top_k_frac)
 
-            X = np.array([[fr[c] for c in FEATURE_COLUMNS] for fr in feature_rows], dtype=float)
-            probs = [float(p) for p in _MODEL_OBJ.predict_proba(X)[:, 1]]
-        else:
-            probs = [
-                min(
-                    0.99,
-                    max(
-                        0.01,
-                        0.45 * fr["exact_module_match"]
-                        + 0.30 * fr["co_failure_score"]
-                        + 0.20 * fr["fail_rate_last_10"]
-                        + 0.05 * fr["touched_config_file"],
-                    ),
-                )
-                for fr in feature_rows
-            ]
-
-        paired = sorted(zip(req.test_ids, probs), key=lambda x: x[1], reverse=True)
-        keep_count = max(1, int(round(len(paired) * req.top_k_frac))) if paired else 0
-
-        ranked_items: list[RankedTestItem] = []
-        for rank_idx, (tid, prob) in enumerate(paired, start=1):
-            selected = rank_idx <= keep_count
-            ranked_items.append(
-                RankedTestItem(
-                    test_id=tid,
-                    fail_prob=round(prob, 4),
-                    rank=rank_idx,
-                    selected=selected,
-                )
-            )
+        for item in ranked_items:
             conn.execute(
                 """
                 INSERT INTO predictions (commit_sha, test_id, fail_prob, rank, selected, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (req.commit_sha, tid, round(prob, 6), rank_idx, int(selected), now),
+                (req.commit_sha, item.test_id, item.fail_prob, item.rank, int(item.selected), now),
             )
 
     return RankTestsResponse(
@@ -214,7 +180,7 @@ def rank_tests(req: RankTestsRequest) -> RankTestsResponse:
 @app.post("/report-results", response_model=ReportResultsResponse)
 def report_results(req: ReportResultsRequest) -> ReportResultsResponse:
     now = datetime.now(timezone.utc).isoformat()
-    diff_entropy = round(math.log2(len(req.changed_files) + 1), 4) if req.changed_files else 0.0
+    diff_entropy = round(compute_diff_entropy(req.changed_files), 4)
 
     with get_connection(DEFAULT_DB_PATH) as conn:
         conn.execute(
@@ -237,7 +203,7 @@ def report_results(req: ReportResultsRequest) -> ReportResultsResponse:
         )
 
         for outcome in req.outcomes:
-            file_path, module_name = _test_file_and_module(outcome.test_id)
+            file_path, module_name = extract_test_file_and_module(outcome.test_id)
             conn.execute(
                 """
                 INSERT OR IGNORE INTO test_cases (test_id, file_path, module_name, avg_duration_ms)
@@ -272,12 +238,11 @@ def metrics_summary() -> MetricsSummaryResponse:
         total_runs = conn.execute("SELECT COUNT(*) FROM test_runs").fetchone()[0]
         total_fails = conn.execute("SELECT COUNT(*) FROM test_runs WHERE status = 'fail'").fetchone()[0]
 
-    fail_rate = (total_fails / total_runs) if total_runs > 0 else 0.0
     return MetricsSummaryResponse(
         total_commits=total_commits,
         total_test_cases=total_tests,
         total_test_runs=total_runs,
-        overall_fail_rate=round(fail_rate, 4),
+        overall_fail_rate=compute_overall_fail_rate(total_fails, total_runs),
         model_loaded=_MODEL_NAME,
     )
 
@@ -298,24 +263,4 @@ def flaky_tests(limit: int = 10) -> list[FlakyTestItem]:
     for row in reversed(rows):
         hist[row["test_id"]].append(1 if row["status"] == "fail" else 0)
 
-    items: list[FlakyTestItem] = []
-    for tid, seq in hist.items():
-        recent = seq[-30:]
-        if len(recent) < 3:
-            continue
-        flips = sum(1 for a, b in zip(recent, recent[1:]) if a != b)
-        score = flips / (len(recent) - 1)
-        fail_rate = sum(recent) / len(recent)
-        if flips > 0:
-            items.append(
-                FlakyTestItem(
-                    test_id=tid,
-                    runs_considered=len(recent),
-                    flips=flips,
-                    flakiness_score=round(score, 4),
-                    fail_rate_30d=round(fail_rate, 4),
-                )
-            )
-
-    items.sort(key=lambda x: (x.flakiness_score, x.flips), reverse=True)
-    return items[:limit]
+    return compute_flaky_tests(hist, limit=limit)

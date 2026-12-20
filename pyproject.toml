@@ -41,3 +41,6 @@ smart_pts = "pytest_pts.plugin"
 
 [tool.setuptools.packages.find]
 include = ["api*", "ml*", "pytest_pts*"]
+
+[tool.pytest.ini_options]
+norecursedirs = ["data", ".venv", ".git", "mlruns"]

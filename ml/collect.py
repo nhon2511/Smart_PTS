@@ -13,7 +13,12 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -181,20 +186,191 @@ def collect_git_commits(repo_path: str, db_path: Path = DEFAULT_DB_PATH, max_com
     return inserted
 
 
+def parse_junit_xml(xml_path: Path) -> list[dict[str, object]]:
+    """Parse pytest --junitxml output into normalized test outcome dicts."""
+    if not xml_path.exists():
+        return []
+    tree = ET.parse(xml_path)
+    root = tree.getroot()
+    outcomes: list[dict[str, object]] = []
+    for case in root.iter("testcase"):
+        classname = case.attrib.get("classname", "unknown")
+        name = case.attrib.get("name", "unknown")
+        duration_ms = round(float(case.attrib.get("time", "0.0")) * 1000.0, 2)
+        file_path = f"{classname.replace('.', '/')}.py"
+        test_id = f"{file_path}::{name}"
+
+        failure = case.find("failure")
+        error = case.find("error")
+        skipped = case.find("skipped")
+        if failure is not None or error is not None:
+            status = "fail"
+            msg = ((failure if failure is not None else error).attrib.get("message", ""))[:200]
+            err_hash: str | None = hashlib.md5(msg.encode("utf-8", errors="ignore")).hexdigest()[:10]
+        elif skipped is not None:
+            status = "skip"
+            err_hash = None
+        else:
+            status = "pass"
+            err_hash = None
+
+        outcomes.append(
+            {
+                "test_id": test_id,
+                "file_path": file_path,
+                "module_name": Path(file_path).stem.lower().replace("test_", ""),
+                "status": status,
+                "duration_ms": duration_ms,
+                "error_hash": err_hash,
+            }
+        )
+    return outcomes
+
+
+def collect_git_with_pytest(
+    repo_path: str,
+    db_path: Path = DEFAULT_DB_PATH,
+    max_commits: int = 25,
+    pytest_timeout: int = 60,
+) -> dict[str, int]:
+    """Traverse real Git commits with PyDriller, run pytest at each commit, and store outcomes."""
+    try:
+        from pydriller import Repository
+    except ImportError as exc:
+        raise RuntimeError("Install optional ML dependencies first: pip install -e '.[ml]'") from exc
+
+    repo = Path(repo_path).resolve()
+    init_db(db_path)
+
+    original_head = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    commits_recorded = 0
+    total_runs = 0
+    total_failures = 0
+
+    env = dict(os.environ)
+    src_dir = repo / "src"
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{repo}" + (f"{os.pathsep}{existing_pp}" if existing_pp else "")
+        if src_dir.exists()
+        else f"{repo}" + (f"{os.pathsep}{existing_pp}" if existing_pp else "")
+    )
+
+    try:
+        with get_connection(db_path) as conn:
+            for commit in Repository(str(repo)).traverse_commits():
+                if commits_recorded >= max_commits:
+                    break
+                sha = commit.hash[:12]
+                files = [
+                    mf.new_path or mf.old_path
+                    for mf in commit.modified_files
+                    if (mf.new_path or mf.old_path)
+                ]
+                lines_added = sum(mf.added_lines for mf in commit.modified_files)
+                lines_deleted = sum(mf.deleted_lines for mf in commit.modified_files)
+                is_config = int(any(Path(f).name in CONFIG_FILES for f in files))
+                diff_entropy = round(math.log2(len(files) + 1), 4) if files else 0.0
+                ts = commit.committer_date.astimezone(timezone.utc).isoformat()
+
+                subprocess.run(
+                    ["git", "-C", str(repo), "checkout", "--quiet", "--force", commit.hash],
+                    check=True,
+                )
+
+                with tempfile.NamedTemporaryFile(suffix=".xml", delete=False) as tmp:
+                    xml_path = Path(tmp.name)
+
+                try:
+                    subprocess.run(
+                        [sys.executable, "-m", "pytest", "-q", f"--junitxml={xml_path}"],
+                        cwd=str(repo),
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=pytest_timeout,
+                        check=False,
+                    )
+                    outcomes = parse_junit_xml(xml_path)
+                except subprocess.TimeoutExpired:
+                    outcomes = []
+                finally:
+                    xml_path.unlink(missing_ok=True)
+
+                if not outcomes:
+                    continue
+
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO commits
+                    (commit_sha, author, timestamp, files_changed_json, lines_added, lines_deleted,
+                     is_config_changed, diff_entropy)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sha,
+                        commit.author.name if commit.author else "unknown",
+                        ts,
+                        json.dumps(files),
+                        lines_added,
+                        lines_deleted,
+                        is_config,
+                        diff_entropy,
+                    ),
+                )
+                for o in outcomes:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO test_cases (test_id, file_path, module_name, avg_duration_ms)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (o["test_id"], o["file_path"], o["module_name"], o["duration_ms"]),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO test_runs (commit_sha, test_id, status, duration_ms, error_hash, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (sha, o["test_id"], o["status"], o["duration_ms"], o["error_hash"], ts),
+                    )
+                    total_runs += 1
+                    if o["status"] == "fail":
+                        total_failures += 1
+
+                commits_recorded += 1
+    finally:
+        subprocess.run(
+            ["git", "-C", str(repo), "checkout", "--quiet", "--force", original_head],
+            check=False,
+        )
+
+    return {
+        "commits": commits_recorded,
+        "test_runs": total_runs,
+        "failures": total_failures,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Collect commit/test history for Smart-PTS.")
-    parser.add_argument("--mode", choices=["synthetic", "git"], default="synthetic")
+    parser.add_argument("--mode", choices=["synthetic", "git", "git-pytest"], default="synthetic")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
     parser.add_argument("--commits", type=int, default=120)
-    parser.add_argument("--repo", type=str, default=".", help="Path to Git repo (for --mode git)")
+    parser.add_argument("--repo", type=str, default=".", help="Path to Git repo (for --mode git / git-pytest)")
     args = parser.parse_args()
 
     if args.mode == "synthetic":
         summary = generate_synthetic_dataset(db_path=args.db, num_commits=args.commits)
         print(f"Generated synthetic dataset at {args.db}: {summary}")
-    else:
+    elif args.mode == "git":
         count = collect_git_commits(repo_path=args.repo, db_path=args.db, max_commits=args.commits)
         print(f"Ingested {count} commits from {args.repo} into {args.db}")
+    else:
+        summary = collect_git_with_pytest(repo_path=args.repo, db_path=args.db, max_commits=args.commits)
+        print(f"Collected real git+pytest dataset at {args.db}: {summary}")
 
 
 if __name__ == "__main__":

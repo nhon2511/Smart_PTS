@@ -37,15 +37,32 @@ def compute_heuristic_prob(features: dict[str, float]) -> float:
     return min(0.99, max(0.01, raw))
 
 
+def _sigmoid_scores(raw_scores: list[float]) -> list[float]:
+    """Map raw ranking margins into (0, 1) while preserving monotonic rank order."""
+    normalized: list[float] = []
+    for val in raw_scores:
+        if val >= 0:
+            z = math.exp(-min(val, 60.0))
+            prob = 1.0 / (1.0 + z)
+        else:
+            z = math.exp(max(val, -60.0))
+            prob = z / (1.0 + z)
+        normalized.append(float(prob))
+    return normalized
+
+
 def score_feature_rows(feature_rows: list[dict[str, float]], model: Any = None) -> list[float]:
-    """Score feature rows using a loaded ML model or the heuristic fallback."""
+    """Score feature rows using a loaded classifier/ranker model or the heuristic fallback."""
     if not feature_rows:
         return []
     if model is not None:
         import numpy as np
 
         matrix = np.array([[row[col] for col in FEATURE_COLUMNS] for row in feature_rows], dtype=float)
-        return [float(prob) for prob in model.predict_proba(matrix)[:, 1]]
+        if hasattr(model, "predict_proba"):
+            return [float(prob) for prob in model.predict_proba(matrix)[:, 1]]
+        raw_preds = [float(val) for val in model.predict(matrix)]
+        return _sigmoid_scores(raw_preds)
     return [compute_heuristic_prob(row) for row in feature_rows]
 
 
